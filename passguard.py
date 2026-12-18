@@ -1,6 +1,13 @@
 import getpass
+import math
 import os
+import re
 import string
+
+KEYBOARD_SEQUENCES = [
+    "qwerty", "asdfgh", "zxcvbn", "12345", "1234", "2345", "3456",
+    "4567", "5678", "6789", "0123", "abcd", "bcde", "cdef", "qazwsx",
+]
 
 
 def check_length(pw: str) -> tuple[int, str | None]:
@@ -8,7 +15,7 @@ def check_length(pw: str) -> tuple[int, str | None]:
         return 2, None
     elif len(pw) >= 8:
         return 1, "Increase length to at least 12 characters for better security."
-    return 0, "Password is too short. Use at least 8–12 characters."
+    return 0, "Password is too short. Use at least 8-12 characters."
 
 
 def check_lowercase(pw: str) -> tuple[int, str | None]:
@@ -35,20 +42,105 @@ def check_symbols(pw: str) -> tuple[int, str | None]:
     return 0, "Add at least one special symbol (e.g., !, @, #, $)."
 
 
-def is_common_password(pw: str, filepath: str = "common_passwords.txt") -> bool:
-    if not os.path.exists(filepath):
-        return False
-    with open(filepath, "r", encoding="utf-8") as file:
-        common = {line.strip().lower() for line in file if line.strip()}
-    return pw.lower() in common
-
-
-def evaluate_password(pw: str) -> tuple[str, int, list[str]]:
+def calculate_entropy(pw: str) -> float:
     if not pw:
-        return "Weak", 0, ["Password cannot be empty."]
+        return 0.0
+    pool_size = 0
+    if any(c.islower() for c in pw):
+        pool_size += 26
+    if any(c.isupper() for c in pw):
+        pool_size += 26
+    if any(c.isdigit() for c in pw):
+        pool_size += 10
+    if any(c in string.punctuation for c in pw):
+        pool_size += len(string.punctuation)
+    if any(c.isspace() for c in pw):
+        pool_size += 1
+    if pool_size == 0:
+        return 0.0
+    return round(len(pw) * math.log2(pool_size), 2)
 
-    if is_common_password(pw):
-        return "Weak", 0, ["This is a very common password. Choose something unique."]
+
+def estimate_crack_time(entropy_bits: float, guesses_per_sec: float = 1e9) -> str:
+    if entropy_bits <= 0:
+        return "Instant"
+    seconds = (2 ** entropy_bits) / guesses_per_sec
+    if seconds < 1:
+        return "Less than a second"
+    elif seconds < 60:
+        return f"{seconds:.1f} seconds"
+    elif seconds < 3600:
+        return f"{seconds / 60:.1f} minutes"
+    elif seconds < 86400:
+        return f"{seconds / 3600:.1f} hours"
+    elif seconds < 31536000:
+        return f"{seconds / 86400:.1f} days"
+    elif seconds < 31536000 * 1000:
+        return f"{seconds / 31536000:.1f} years"
+    return "Centuries+"
+
+
+def load_common_words(filepath: str = "common.txt") -> set[str]:
+    if not os.path.exists(filepath):
+        return set()
+    with open(filepath, "r", encoding="utf-8") as file:
+        return {line.strip().lower() for line in file if line.strip()}
+
+
+def detect_common_word(pw: str, common_words: set[str] | None = None) -> tuple[bool, bool, str | None]:
+    """Returns (is_exact_match, contains_common_word, matched_word)."""
+    words = common_words if common_words is not None else load_common_words()
+    pw_lower = pw.lower()
+    if pw_lower in words:
+        return True, True, pw_lower
+    for word in words:
+        if len(word) >= 4 and word in pw_lower:
+            return False, True, word
+    return False, False, None
+
+
+def detect_patterns(pw: str) -> list[str]:
+    flags = []
+    pw_lower = pw.lower()
+
+    for seq in KEYBOARD_SEQUENCES:
+        if seq in pw_lower or seq[::-1] in pw_lower:
+            flags.append(f"Avoid keyboard or sequential pattern ('{seq}').")
+            break
+
+    if re.search(r"(.)\1{2,}", pw):
+        flags.append("Avoid repeated characters (e.g., 'aaa', '111').")
+
+    if re.search(r"(19\d{2}|20\d{2})", pw):
+        flags.append("Avoid including years (e.g., 2004, 2024).")
+
+    return flags
+
+
+def evaluate_password(pw: str, common_words: set[str] | None = None) -> dict:
+    if not pw:
+        return {
+            "rating": "Weak",
+            "score": 0,
+            "entropy": 0.0,
+            "crack_time": "Instant",
+            "warnings": [],
+            "tips": ["Password cannot be empty."],
+        }
+
+    entropy = calculate_entropy(pw)
+    crack_time = estimate_crack_time(entropy)
+
+    exact_common, has_common_word, matched_word = detect_common_word(pw, common_words)
+    if exact_common:
+        return {
+            "rating": "Weak",
+            "score": 0,
+            "entropy": entropy,
+            "crack_time": "Instant (common password)",
+            "warnings": [f"Exact match with common password '{matched_word}'."],
+            "tips": ["This is a very common password. Choose something unique."],
+        }
 
     checks = [
         check_length(pw),
@@ -57,9 +149,20 @@ def evaluate_password(pw: str) -> tuple[str, int, list[str]]:
         check_digits(pw),
         check_symbols(pw),
     ]
-
     total_score = sum(score for score, _ in checks)
     tips = [tip for _, tip in checks if tip is not None]
+
+    warnings = []
+    if has_common_word:
+        warnings.append(f"Contains common word '{matched_word}'.")
+        total_score -= 2
+
+    pattern_warnings = detect_patterns(pw)
+    if pattern_warnings:
+        warnings.extend(pattern_warnings)
+        total_score -= len(pattern_warnings)
+
+    total_score = max(0, total_score)
 
     if total_score <= 2:
         rating = "Weak"
@@ -68,23 +171,39 @@ def evaluate_password(pw: str) -> tuple[str, int, list[str]]:
     else:
         rating = "Strong"
 
-    return rating, total_score, tips
+    return {
+        "rating": rating,
+        "score": total_score,
+        "entropy": entropy,
+        "crack_time": crack_time,
+        "warnings": warnings,
+        "tips": tips,
+    }
 
 
 def main():
-    print("=== PassGuard: CLI Password Strength Checker ===")
+    print("=== PassGuard v2: Entropy & Pattern Strength Checker ===")
     print("Note: Input is hidden for your security.\n")
 
     password = getpass.getpass("Enter a password to test: ")
-    rating, score, tips = evaluate_password(password)
+    result = evaluate_password(password)
 
-    print(f"\nStrength Rating : {rating} ({score}/6)")
-    if tips:
-        print("Improvement Tips:")
-        for tip in tips:
+    print(f"\nStrength Rating   : {result['rating']} ({result['score']}/6)")
+    print(f"Estimated Entropy : {result['entropy']} bits")
+    print(f"Est. Crack Time   : {result['crack_time']} (at 1B guesses/sec)")
+
+    if result["warnings"]:
+        print("\nPattern / Common Word Warnings:")
+        for w in result["warnings"]:
+            print(f"  [!] {w}")
+
+    if result["tips"]:
+        print("\nImprovement Tips:")
+        for tip in result["tips"]:
             print(f"  - {tip}")
-    else:
-        print("Great job! Your password meets all strength criteria.")
+
+    if not result["warnings"] and not result["tips"]:
+        print("\nGreat job! Your password meets all strength criteria with no weak patterns.")
 
 
 if __name__ == "__main__":
