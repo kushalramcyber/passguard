@@ -1,8 +1,14 @@
 import getpass
+import hashlib
+import json
 import math
 import os
 import re
 import string
+import requests
+
+HIBP_RANGE_URL = "https://api.pwnedpasswords.com/range/"
+CACHE_FILE = "hibp_cache.json"
 
 KEYBOARD_SEQUENCES = [
     "qwerty", "asdfgh", "zxcvbn", "12345", "1234", "2345", "3456",
@@ -88,7 +94,6 @@ def load_common_words(filepath: str = "common.txt") -> set[str]:
 
 
 def detect_common_word(pw: str, common_words: set[str] | None = None) -> tuple[bool, bool, str | None]:
-    """Returns (is_exact_match, contains_common_word, matched_word)."""
     words = common_words if common_words is not None else load_common_words()
     pw_lower = pw.lower()
     if pw_lower in words:
@@ -115,6 +120,74 @@ def detect_patterns(pw: str) -> list[str]:
         flags.append("Avoid including years (e.g., 2004, 2024).")
 
     return flags
+
+
+def hash_password_sha1(pw: str) -> tuple[str, str]:
+    """Returns (prefix, suffix) of the uppercase SHA-1 hash."""
+    full_hash = hashlib.sha1(pw.encode("utf-8")).hexdigest().upper()
+    return full_hash[:5], full_hash[5:]
+
+
+def _load_cache(cache_file: str = CACHE_FILE) -> dict:
+    if not os.path.exists(cache_file):
+        return {}
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_cache(cache: dict, cache_file: str = CACHE_FILE) -> None:
+    try:
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except OSError:
+        pass
+
+
+def check_pwned_password(
+    pw: str,
+    timeout: int = 5,
+    use_cache: bool = True,
+    cache_file: str = CACHE_FILE,
+) -> tuple[int | None, str]:
+    """
+    Checks if a password appears in known breaches using k-Anonymity.
+    Returns (breach_count, status_message). breach_count is None on network error.
+    """
+    prefix, suffix = hash_password_sha1(pw)
+    response_text = None
+
+    if use_cache:
+        cache = _load_cache(cache_file)
+        if prefix in cache:
+            response_text = cache[prefix]
+
+    if response_text is None:
+        url = f"{HIBP_RANGE_URL}{prefix}"
+        try:
+            res = requests.get(url, timeout=timeout)
+            res.raise_for_status()
+            response_text = res.text
+            if use_cache:
+                cache = _load_cache(cache_file)
+                cache[prefix] = response_text
+                _save_cache(cache, cache_file)
+        except requests.Timeout:
+            return None, "Breach check skipped: Request timed out. Please try again."
+        except requests.RequestException:
+            return None, "Breach check skipped: Unable to reach HIBP API (check your internet)."
+
+    for line in response_text.splitlines():
+        if ":" not in line:
+            continue
+        hash_suffix, count_str = line.split(":", 1)
+        if hash_suffix.strip().upper() == suffix:
+            count = int(count_str.strip())
+            return count, f"Found in {count:,} known data breaches! Do NOT use this password."
+
+    return 0, "Not found in known data breaches."
 
 
 def evaluate_password(pw: str, common_words: set[str] | None = None) -> dict:
@@ -182,8 +255,8 @@ def evaluate_password(pw: str, common_words: set[str] | None = None) -> dict:
 
 
 def main():
-    print("=== PassGuard v2: Entropy & Pattern Strength Checker ===")
-    print("Note: Input is hidden for your security.\n")
+    print("=== PassGuard v3: Entropy, Patterns & k-Anonymity Breach Checker ===")
+    print("Note: Input is hidden. Only the first 5 chars of the SHA-1 hash are sent to HIBP.\n")
 
     password = getpass.getpass("Enter a password to test: ")
     result = evaluate_password(password)
@@ -191,6 +264,11 @@ def main():
     print(f"\nStrength Rating   : {result['rating']} ({result['score']}/6)")
     print(f"Estimated Entropy : {result['entropy']} bits")
     print(f"Est. Crack Time   : {result['crack_time']} (at 1B guesses/sec)")
+
+    breach_count, breach_msg = check_pwned_password(password)
+    prefix, _ = hash_password_sha1(password)
+    print(f"SHA-1 Prefix Sent : {prefix} (k-Anonymity)")
+    print(f"Breach Check      : {breach_msg}")
 
     if result["warnings"]:
         print("\nPattern / Common Word Warnings:")
@@ -202,8 +280,8 @@ def main():
         for tip in result["tips"]:
             print(f"  - {tip}")
 
-    if not result["warnings"] and not result["tips"]:
-        print("\nGreat job! Your password meets all strength criteria with no weak patterns.")
+    if not result["warnings"] and not result["tips"] and breach_count == 0:
+        print("\nGreat job! Your password is strong and has no known breach exposure.")
 
 
 if __name__ == "__main__":
